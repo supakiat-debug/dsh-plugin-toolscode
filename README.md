@@ -36,138 +36,129 @@ produce identical bytes, so `toolsChanged()` sees no churn and the KV / prompt c
 stays warm. A shrink that throws logs a warning and falls through to the full-size
 prompt: this plugin can lose you a saving, never a request.
 
-## Measured
+Read it in this order: [How it works](#how-it-works) (the mechanism and the rules that
+shaped it), [What this deployment actually runs](#what-this-deployment-actually-runs)
+(the keys, tools and servers in use on a real box), [Measured](#measured) plus
+[Automated suites](#automated-suites-re-run-against-the-installed-harness) (results from
+five different kinds of measurement), then [Install](#install), [Configure](#configure),
+[Other harnesses](#other-harnesses-pi-and-hermes), [Verifying](#verifying),
+[Tests](#tests), [Limitations](#limitations) and [Patch notes](#patch-notes).
 
-PTC mode is where the cost concentrates, because that is where the schemas hide: once a
-preset presents tools as a TypeScript SDK, the wire `tools[]` holds a single entry
-(`run_code`) and the whole contract moves into the `tools:sdk` prompt section.
+## How it works
 
-Replayed with the plugin's own shrinkers over the exact bytes a real assembly served on
-a 10-server deployment — 386 declarations, 349 of them MCP, verified by hash against the
-logged request header. Tokens at 3.8 chars/token; `tools:sdk` is the section, whole
-prompt is everything before the first user message:
+Four public-API mechanisms. No core patches, **no registry mutation**.
 
-| variant | `tools:sdk` | whole prompt | ≈ tokens | vs live |
-| --- | --- | --- | --- | --- |
-| A v0.1 as deployed (prose caps only) | 140,694 | 157,616 | 41,478 | — |
-| B `lines` style, no docs | 87,199 | 104,121 | 27,400 | −33.9% |
-| C `lines` style + docs 90 | 120,116 | 137,038 | 36,063 | −13.1% |
-| D `table`, no docs | 80,159 | 97,081 | 25,548 | −38.4% |
-| E `table` + docs 90 | 112,378 | 129,300 | 34,026 | −18.0% |
-| F `table` + docs 160 | 129,059 | 145,981 | 38,416 | −7.4% |
-| G `sdkOutputMap: stub` only | 98,617 | 115,539 | 30,405 | −26.7% |
-| **H `table` + stub, no docs** | **42,670** | **59,592** | **15,682** | **−62.2%** |
-| **I `table` + stub + docs 90 (recommended)** | **74,889** | **91,811** | **24,161** | **−41.8%** |
-| J `table` + stub + docs 160 | 91,570 | 108,492 | 28,551 | −31.2% |
+1. **Assembly-time wire shrink.** `dsh-system-prompt` builds the final request header —
+   sections, contexts *and* `tools[]` — *before* running the `system-prompt/assemble`
+   waterfall. A post-order listener (`after next()`) maps every tool whose JSON exceeds
+   `minChars` through `shrinkToolSchema`: prose annotations are capped or dropped, while
+   every structural keyword (`type`, `properties`, `required`, `enum`, `const`, bounds,
+   `$ref`) is copied byte-for-byte, so validation semantics and provider-side strict modes
+   are untouched.
 
-Live on the same box after upgrading, on a 34-declaration inventory (MCP servers off),
-measured out of the session logs with `tools/measure.mjs`:
+   This works regardless of which scope layer registered the tools — which matters: in a
+   web deployment the root-plane tool rows are often `disabled: true` and every preset
+   mounts its own, so tools live in the preset's standing layer and are invisible to
+   global-registry tricks (the first shadow-registration design measured exactly −0%
+   because of this). The assembly is the one place every visible tool passes through,
+   whatever its origin.
 
-```
-A/B on an identical declaration inventory (34 entries, 0 MCP), newest slimmed assembly at 24372c:
-  vs nothing shrunk        tools:sdk = 34885c  -> -10513c (30.1%, ~2767 tok/step)
-  vs v0.1 prose caps       tools:sdk = 30454c  ->  -6082c (20.0%, ~1601 tok/step)
-```
+   From dsh 0.2, presentation moved out of `ToolsService` into a mountable tool executor
+   (`tools.mode` is `z.never()`), so `tools[]` no longer enters this carrier at all — the
+   shrink moves with it. With `executor: wrap` the plugin registers a wrapper over the
+   executor the scope already selected: `describe()` runs exactly the pass above over what
+   the inner executor returns, `execute()` delegates untouched, and the bytes the model
+   reads are the same bytes either way. When to turn it on, and why it refuses to shadow a
+   PTC executor, is in [The executor contract](#the-executor-contract-dsh-02).
 
-With MCP servers off nothing matches `sdkSlimInclude: ["mcp__*"]`, and the
-`sdkSlimMinEntries` gate refuses to rewrite a section that small — so that 20% is the
-`ToolOutputMap` stub on its own, cleanly isolated. The stub is also the cheapest knob on
-a small deployment: 34 result typings for one line.
+2. **Section shrink.** In the same waterfall `mcp:*` sections are truncated to
+   `instructionsCap`, and — when `sdkDescriptionCap` is set — the `tools:sdk` section goes
+   through `shrinkSdkSection`, which rewrites every JSDoc block longer than
+   `sdkBlockMinChars`: summary capped, `@param` / `@returns` lines capped (the parameter
+   name and the ` - ` separator survive), `@example` bodies dropped. Strip the comments
+   from the result and you get the input back byte-for-byte — that structural invariant is
+   a unit test, not a promise. `run_code`, the PTC transport itself, is never shrunk.
 
-### Live with all ten MCP servers mounted (1–2 ธ.ค. 2026)
+3. **Declaration slimming** (`lib/sdk-slim.js`, v0.2). The prose caps cannot reach the
+   declarations, and with MCP servers attached the declarations dominate: 349 MCP tools
+   cost 109k of a 157k character prompt. `slimEntries()` rewrites matched entries one per
+   line (`table`) or strips their comments (`lines`), keeping tool names, argument names
+   and types intact; `stubOutputMap()` collapses `ToolOutputMap` to
+   `[toolName: string]: JsonValue | undefined`. Both are pure, opt-in and idempotent, and
+   the renderer's own text between entries is never touched, so entries outside the
+   include list stay byte-identical. What the compact table stops spelling out — the MCP
+   result envelope, the disclosure path — is said once, in a 457-character note appended to
+   the section (`sdkSlimMarker: false` drops it).
 
-The capture above is the floor. This is the case the slim was built for, and the first one
-measurable on a running server: 10 MCP servers mounted, the config rows untouched, and the
-bytes read back out of the session log rather than recomputed — 431 declarations, 397 of them
-MCP, 76,813 chars of `tools:sdk` inside a 94,428-char prompt (24,849 tokens, 19.0% of 128k),
-every one of those 397 on a single line, `ToolOutputMap` a one-line stub, and the five dropped
-tools gone from the declarations as well. Re-applying the config to the served section returns
-those exact bytes (0 residual), which is the cache claim, observed.
+4. **Self-heal via `tools/post-execute`.** The plugin remembers the real wire schemas it
+   shrank (refreshed every assembly). A thrown `ToolArgsError` is normalized by dispatch
+   into an error result carrying `error.info.name` and *still flows through post-execute*;
+   the listener blocks it with the original violations plus the full real parameter schema
+   attached. Scope-filtered dispatch means the listener only sees calls made by agents
+   under the mount scope. A tool whose *declaration* was slimmed is rescued the same way:
+   an argument-shaped rejection — including the plain error objects MCP servers return,
+   which never carry `ToolArgsError` — is answered with the live registry schema, or with
+   the stored original declaration when the registry is out of reach. Runtime failures (a
+   server that is simply down) are left exactly as they are, and `sdkSlimHeal: false`
+   switches the rescue off. On dsh 0.2 the arguments are rejected inside the pipeline, ahead
+   of dispatch, and the normalized `ToolArgsError` still arrives on this hook (verified
+   against 0.2.2-rc.1) — armed by `describe()` instead of the assembly.
 
-One correction, because the first figure was quoted here: an earlier read of the same log said
-78,174c for this section. That slice ran past the slimming note into the guidance paragraph after
-it, which carries no heading of its own — the section stops at the note, 1,361c earlier.
+### The rules every stage holds to
 
-Two exact A/Bs, over real served sections kept on disk and hash-verified, pushed through the
-deployed pipeline stage by stage:
+The design decisions show up in the numbers, so they are worth stating before the
+mechanics that follow from them:
 
-| served with MCP on | `tools:sdk` | saved | same prompt unshrunk |
-| --- | --- | --- | --- |
-| 22 ต.ค., nothing shrunk — 374 declarations | 216,223 → **71,342** | **−67.0%** (≈38.1k tok/step) | 239,396c |
-| 1 พ.ย., v0.1 prose caps — 386 declarations | 140,694 → **73,147** | **−48.0%** (≈17.8k tok/step) | 162,062c |
+- **Nothing is taken away from the harness.** The registry keeps every real definition,
+  so argument validation, output validation, GUI cards and the executed body are exactly
+  what they were. The plugin edits only the bytes a model reads on the way to that code.
+- **Every transform is pure and byte-stable.** Same input, same output, so
+  `toolsChanged()` sees no churn and the prefix cache keeps hitting; a shrink that
+  re-rendered per assembly would cost more in re-prefill than it saves in tokens.
+- **Lossy is the point, and it is paid for twice over.** Nuance is dropped from every
+  step and handed back once, on demand, through self-heal: a schema on request instead
+  of a schema in every prompt.
+- **A plugin never takes the agent down.** Every refusal — no executor, a section-owning
+  executor, a wrapper already mounted, a shrink that throws — is a warning plus a
+  full-size prompt. This plugin can lose you a saving, never a request.
+- **Numbers come from served bytes.** Every figure below is read out of a session log, a
+  sidecar written at assembly time, or a hash-verified capture on disk; never scaled from
+  a per-entry mean, which the last re-measure proved 14.9% low.
 
-What the section costs unshrunk is no longer an estimate. `statsFile` + `statsDumpRaw` (under
-Verifying) keep both endpoints and the unshrunk text itself, measured on the 2 ธ.ค. assembly:
-**281,441c → 76,813c, −72.7%**, stage by stage `drop` −3,654, prose caps −129,356,
-`slim table` −31,155, `ToolOutputMap` stub −40,920, marker +457 — and re-applying the deployed
-rows to that dump reproduces the section the session log holds, byte for byte. The whole prompt
-is 299,056c → 94,428c: **60.0% of a 128k window before the first user message down to 19.0%**,
-53.8k tokens a step. The scaled estimate this replaces (≈239,589c, per-entry means of the 22 ต.ค.
-bytes) was 14.9% low, and the per-server split below is why a mean hides.
+### The executor contract (dsh 0.2)
 
-| server | declarations | unshrunk | served | share of unshrunk |
-| --- | --- | --- | --- | --- |
-| pdfcraft | 432 | 129,856 | 29,898 | 46.6% |
-| comfy | 78 | 48,399 | 6,143 | 17.4% |
-| (core tools) | 74 | 31,201 | 17,831 | 11.2% |
-| blender | 24 | 17,836 | 1,733 | 6.4% |
-| effectcraft | 54 | 15,863 | 4,285 | 5.7% |
-| gridcraft | 44 | 8,523 | 3,009 | 3.1% |
-| photocraft | 52 | 8,186 | 3,407 | 2.9% |
-| wordcraft | 36 | 6,639 | 2,503 | 2.4% |
-| soundcraft | 34 | 4,802 | 2,453 | 1.7% |
-| filmcraft | 34 | 4,576 | 2,294 | 1.6% |
-| laya | 6 | 2,888 | 431 | 1.0% |
+0.2 turned tool presentation into a mountable service: `ctx.tools.setExecutor(executor)`
+takes an object with `describe(definitions)` and `execute(batch)` — one executor per scope —
+and `selectExecutor(scope)` answers with the nearest one walking up the scope chain. The
+plugin's wrapper is that object with a shrink in the middle, and it mounts only when asked:
 
-Declarations plus result typings, read out of the dump and out of the served section. One server
-is 46.6% of the section on its own, so a mean over 431 declarations is a price nobody actually
-pays — and `include` is the lever that says so.
+- `executor: 'wrap'` (default `'off'`, which is all dsh 0.1 needs) resolves the executor the
+  mount scope selects and registers a wrapper over it on the plugin's own scope, so **the row
+  has to mount below the executor row**. In the real deployment the executor is the profile
+  default and this bundle's row is a profile patch: nearer to the agents, so the wrapper
+  serves them and every scope under them, while an agent that resolves a different executor
+  keeps that executor's contract.
+- The wrapper presents no sections of its own and refuses to replace an executor that does.
+  A PTC executor owns `tools:ptc-only` and `tools:sdk`, and an executor's section renders only
+  while it is the selected one — shadow it and the very section this plugin shrinks goes blank
+  for exactly the agents the wrapper was meant to help, traded away for a wire that in PTC mode
+  carries nothing but `run_code`. So: `wrap` where the native executor presents, `off` where a
+  PTC executor does, and the plugin logs that reasoning instead of overriding it.
+- `execute()` is a pure delegate. The pipeline emits `tools/post-execute` for every call it
+  ran, including the ones it rejected itself, so self-heal needs no second path — only the
+  real schemas, which `describe()` now hands it exactly as the assembly used to.
+- Every refusal is a warning, never a throw: no executor in the composition, an executor that
+  owns sections, a scope already carrying a wrapper (the first stays in charge), a harness
+  without the contract at all. A plugin that throws at mount takes the agent down with it.
 
-Cross-check worth having: run the same pipeline over the 1 พ.ย. bytes with the `drop` row turned
-off and it returns 74,889 + 457 — the variant I figure from the sweep above, to the character. The
-recommended row and the live section are the same code path, not a simulation of it.
+The shrink inside the wrapper is the same pure `shrinkToolSchema` pass, so it is as
+byte-stable as the assembly one — a test assembles twice and compares bytes.
 
-Self-heal, first live capture — with MCP off it had nothing to catch. `get_cell` without `cell`
-and `doc_open` without `path` were rejected and came back carrying the tool's real JSON Schema:
-672c and 626c, 17–22 ms, no side effect. A PTC wire of one tool still gets the real contract
-back, once, on demand — which is what makes `unknown` affordable on the 302 of 397 MCP entries
-(76%) the renderer cannot type, instead of ~45.7k tokens of schema every step.
-
-The `mcp:*` instruction sections rode along: 9 sections, 8,529c, `comfy` alone over
-`instructionsCap` (2,033c, truncation marker set). `research/toolcode/v13_mcp_live.txt` is the
-full dump; `research/toolcode/measure_v13_mcp_live.mjs` regenerates it and writes nothing but
-its own `--out` file.
-
-### Wire `tools[]` (native presentation)
-
-Config sweep over the biggest `tools[]` payloads in the same logs
-(`minChars` / `descriptionCap` / `nestedDescriptionCap`):
-
-| config | 35 tools | 77 tools (comfy) | 333 tools |
-| --- | --- | --- | --- |
-| 1200/200/100 (defaults) | −11% | −42% | −11% |
-| **600/160/80 (recommended)** | **−24%** | **−52%** | **−20%** |
-| 400/120/60 | −31% | −57% | −25% |
-
-Live: core 38 tools 32,153 → 24,646c (−23.3%), comfy 39 tools 61,736 → 20,072c
-(−67.5%), a 35-tool session's whole wire 31,140 → 23,633c (−24.1%), with 0.1–0.3%
-residual over-cap prose.
-
-Those captures are 0.1 traffic. The shrink is a transform over the schemas, not over a
-carrier, so on dsh 0.2 the identical pass at `describe()` time emits byte-for-byte the same
-schemas — pinned by the integration suite on both harnesses rather than by a second capture.
-
-### Why 90 characters of description are worth keeping
-
-The harness renders an MCP tool's arguments as `unknown` whenever its JSON Schema uses a
-construct the SDK type renderer does not map — in practice `"type": ["string", "number"]`
-unions, which MCP servers emit freely and `jsonSchemaToTs` answers with `unknown`.
-**241 of the 349** MCP tools in that deployment render that way (live today, 10 servers and
-397 MCP declarations: **302, 76%**), so for them the
-description is all the declaration says. Keep `sdkSlimDocCap: 90` unless every server
-ships scalar-only schemas; `0` (variant H) is for boxes where the model already knows
-the servers by heart. Fixing the renderer upstream would shrink the section further on
-its own.
+**Determinism contract.** Every transform is a pure function of the assembled input, so
+caches stay warm and a restart mid-conversation does not re-price the history. Reading an
+uninjected service off `ctx` throws in cordis rather than returning `undefined`, which is
+why the plugin declares `inject: ['systemPrompt', 'tools']` and keeps every registry
+lookup inside a `try`.
 
 ### The PTC contradiction (`ptcDropSections` / `ptcSectionText`, v0.5)
 
@@ -208,6 +199,236 @@ wire. `ptcDropSections` runs before `ptcSectionText`, and an override can never 
 section: keep the consolidated text on a name you did not delete. A configured name the
 assembly does not serve is a silent no-op, so the plugin warns and prints the names it
 *does* serve.
+
+### Why 90 characters of description are worth keeping
+
+The harness renders an MCP tool's arguments as `unknown` whenever its JSON Schema uses a
+construct the SDK type renderer does not map — in practice `"type": ["string", "number"]`
+unions, which MCP servers emit freely and `jsonSchemaToTs` answers with `unknown`.
+**241 of the 349** MCP tools in that deployment render that way (live today, 10 servers and
+397 MCP declarations: **302, 76%**), so for them the
+description is all the declaration says. Keep `sdkSlimDocCap: 90` unless every server
+ships scalar-only schemas; `0` (variant H) is for boxes where the model already knows
+the servers by heart. Fixing the renderer upstream would shrink the section further on
+its own.
+
+## What this deployment actually runs
+
+Everything above is the package. This is the row that is live on the box the numbers here
+come from: dsh 0.1.7-rc.2, the `ptc` preset, the plugin mounted once at profile scope
+(`dsh plugin --profile web add <checkout>`) and patched in
+`~/.dsh/profiles/web/cordis.patch.yml`.
+
+**The surface it is handed** (read out of the live `request/header`, not out of config):
+
+- `tools[]`: **one** entry, `run_code`, 2,124 chars. PTC moved the whole contract into
+  the prompt, so the wire shrink has nothing to do here and `executor` stays `off`.
+- `tools:sdk`: **431 declarations, 397 of them MCP**, from 10 mounted MCP servers —
+  pdfcraft, comfy, blender, effectcraft, gridcraft, photocraft, wordcraft, soundcraft,
+  filmcraft, laya.
+- `mcp:*` instruction sections: 10 mounted, 9 carrying text, 8,520 chars after
+  `instructionsCap`.
+
+**The keys the row sets**, and what each one decides here:
+
+```yaml
+minChars: 600                # wire schemas below this are left alone (a native-mount lever)
+descriptionCap: 160          # wire descriptions (dormant here: the wire holds run_code)
+nestedDescriptionCap: 80     # the same, for property descriptions
+instructionsCap: 2000        # comfy alone is over it (2,033c, truncation marker set)
+sdkDescriptionCap: 160       # JSDoc summaries in the generated declarations
+sdkTagCap: 80                # each @param / @returns line
+sdkSlimInclude: ["mcp__*"]   # collapse the MCP flood; the 74 core declarations keep shape
+sdkSlimStyle: table          # one line per tool
+sdkSlimDocCap: 90            # 302 of 397 MCP tools render unknown args, so prose is the type
+sdkOutputMap: stub           # 397 result typings -> one index signature
+drop: [web_search, multi_search, platform_search, video_search, free_search_test]
+ptcDropSections: ["tool:doc_*", "tool:subagent*"]
+```
+
+`drop` takes those five off the wire **and** out of the generated declarations, because in
+PTC the declarations are the wire: -3,654 chars a step, and the registry still dispatches
+all five for anything that already holds the handle.
+
+**Prose this deployment owns** — `sectionText` for native assemblies (9 names),
+`ptcSectionText` for PTC assemblies (10 names): `free-search:engines`, `tool:web_search`,
+`ui:deliverable-file-references`, `app:web-surface`, `harness:source`, `tool:goal`,
+`tool:workflow`, `tool:jobs`, `context:file-reference`, plus PTC-only `tool:read`,
+`tool:write`, `tool:edit`, `tool:glob`, `tool:grep`, `tool:web_fetch`. On the PTC half the
+saving is not even the point: eight sections that told the model to call tools it may not
+call collapse into one 631-char paragraph about SDK calls.
+
+**Left at the default on purpose**: `executor: off` (0.1 has no executor to wrap, and a
+PTC executor would be shadowed), `contextText: {}` (the runtime-context snapshot
+re-renders when a policy changes, so hand-written prose there freezes a stale policy into
+every later prompt), `sdkSlimMinEntries: 8`, `sdkSlimMarker: true`, `sdkSlimHeal: true`,
+`sdkSlimRecord: true`. `statsFile` and `statsDumpRaw` were armed for the measurement boot
+through `TOOLSCODE_STATS_FILE` / `TOOLSCODE_STATS_RAW`, not through config, and the files
+they wrote are the source of every endpoint quoted below.
+
+**What that row produces**, measured on the assembly it served: `tools:sdk` 281,441c →
+76,813c (−72.7%); whole prompt 299,056c → 94,428c, i.e. 60.0% of a 128k window before the
+first user message down to 19.0%.
+
+## Measured
+
+PTC mode is where the cost concentrates, because that is where the schemas hide: once a
+preset presents tools as a TypeScript SDK, the wire `tools[]` holds a single entry
+(`run_code`) and the whole contract moves into the `tools:sdk` prompt section.
+
+Replayed with the plugin's own shrinkers over the exact bytes a real assembly served on
+a 10-server deployment — 386 declarations, 349 of them MCP, verified by hash against the
+logged request header. Tokens at 3.8 chars/token; `tools:sdk` is the section, whole
+prompt is everything before the first user message:
+
+| variant | `tools:sdk` | whole prompt | ≈ tokens | vs live |
+| --- | --- | --- | --- | --- |
+| A v0.1 as deployed (prose caps only) | 140,694 | 157,616 | 41,478 | — |
+| B `lines` style, no docs | 87,199 | 104,121 | 27,400 | −33.9% |
+| C `lines` style + docs 90 | 120,116 | 137,038 | 36,063 | −13.1% |
+| D `table`, no docs | 80,159 | 97,081 | 25,548 | −38.4% |
+| E `table` + docs 90 | 112,378 | 129,300 | 34,026 | −18.0% |
+| F `table` + docs 160 | 129,059 | 145,981 | 38,416 | −7.4% |
+| G `sdkOutputMap: stub` only | 98,617 | 115,539 | 30,405 | −26.7% |
+| **H `table` + stub, no docs** | **42,670** | **59,592** | **15,682** | **−62.2%** |
+| **I `table` + stub + docs 90 (recommended)** | **74,889** | **91,811** | **24,161** | **−41.8%** |
+| J `table` + stub + docs 160 | 91,570 | 108,492 | 28,551 | −31.2% |
+
+Live on the same box after upgrading, on a 34-declaration inventory (MCP servers off),
+measured out of the session logs with `tools/measure.mjs`:
+
+```
+A/B on an identical declaration inventory (34 entries, 0 MCP), newest slimmed assembly at 24372c:
+  vs nothing shrunk        tools:sdk = 34885c  -> -10513c (30.1%, ~2767 tok/step)
+  vs v0.1 prose caps       tools:sdk = 30454c  ->  -6082c (20.0%, ~1601 tok/step)
+```
+
+With MCP servers off nothing matches `sdkSlimInclude: ["mcp__*"]`, and the
+`sdkSlimMinEntries` gate refuses to rewrite a section that small — so that 20% is the
+`ToolOutputMap` stub on its own, cleanly isolated. The stub is also the cheapest knob on
+a small deployment: 34 result typings for one line.
+
+### Live with all ten MCP servers mounted (1–2 Dec 2026)
+
+The capture above is the floor. This is the case the slim was built for, and the first one
+measurable on a running server: 10 MCP servers mounted, the config rows untouched, and the
+bytes read back out of the session log rather than recomputed — 431 declarations, 397 of them
+MCP, 76,813 chars of `tools:sdk` inside a 94,428-char prompt (24,849 tokens, 19.0% of 128k),
+every one of those 397 on a single line, `ToolOutputMap` a one-line stub, and the five dropped
+tools gone from the declarations as well. Re-applying the config to the served section returns
+those exact bytes (0 residual), which is the cache claim, observed.
+
+One correction, because the first figure was quoted here: an earlier read of the same log said
+78,174c for this section. That slice ran past the slimming note into the guidance paragraph after
+it, which carries no heading of its own — the section stops at the note, 1,361c earlier.
+
+Two exact A/Bs, over real served sections kept on disk and hash-verified, pushed through the
+deployed pipeline stage by stage:
+
+| served with MCP on | `tools:sdk` | saved | same prompt unshrunk |
+| --- | --- | --- | --- |
+| 22 Oct, nothing shrunk — 374 declarations | 216,223 → **71,342** | **−67.0%** (≈38.1k tok/step) | 239,396c |
+| 1 Nov, v0.1 prose caps — 386 declarations | 140,694 → **73,147** | **−48.0%** (≈17.8k tok/step) | 162,062c |
+
+What the section costs unshrunk is no longer an estimate. `statsFile` + `statsDumpRaw` (under
+Verifying) keep both endpoints and the unshrunk text itself, measured on the 2 Dec assembly:
+**281,441c → 76,813c, −72.7%**, stage by stage `drop` −3,654, prose caps −129,356,
+`slim table` −31,155, `ToolOutputMap` stub −40,920, marker +457 — and re-applying the deployed
+rows to that dump reproduces the section the session log holds, byte for byte. The whole prompt
+is 299,056c → 94,428c: **60.0% of a 128k window before the first user message down to 19.0%**,
+53.8k tokens a step. The scaled estimate this replaces (≈239,589c, per-entry means of the 22 Oct
+bytes) was 14.9% low, and the per-server split below is why a mean hides.
+
+| server | declarations | unshrunk | served | share of unshrunk |
+| --- | --- | --- | --- | --- |
+| pdfcraft | 432 | 129,856 | 29,898 | 46.6% |
+| comfy | 78 | 48,399 | 6,143 | 17.4% |
+| (core tools) | 74 | 31,201 | 17,831 | 11.2% |
+| blender | 24 | 17,836 | 1,733 | 6.4% |
+| effectcraft | 54 | 15,863 | 4,285 | 5.7% |
+| gridcraft | 44 | 8,523 | 3,009 | 3.1% |
+| photocraft | 52 | 8,186 | 3,407 | 2.9% |
+| wordcraft | 36 | 6,639 | 2,503 | 2.4% |
+| soundcraft | 34 | 4,802 | 2,453 | 1.7% |
+| filmcraft | 34 | 4,576 | 2,294 | 1.6% |
+| laya | 6 | 2,888 | 431 | 1.0% |
+
+Declarations plus result typings, read out of the dump and out of the served section. One server
+is 46.6% of the section on its own, so a mean over 431 declarations is a price nobody actually
+pays — and `include` is the lever that says so.
+
+Cross-check worth having: run the same pipeline over the 1 Nov bytes with the `drop` row turned
+off and it returns 74,889 + 457 — the variant I figure from the sweep above, to the character. The
+recommended row and the live section are the same code path, not a simulation of it.
+
+Self-heal, first live capture — with MCP off it had nothing to catch. `get_cell` without `cell`
+and `doc_open` without `path` were rejected and came back carrying the tool's real JSON Schema:
+672c and 626c, 17–22 ms, no side effect. A PTC wire of one tool still gets the real contract
+back, once, on demand — which is what makes `unknown` affordable on the 302 of 397 MCP entries
+(76%) the renderer cannot type, instead of ~45.7k tokens of schema every step.
+
+The `mcp:*` instruction sections rode along: 9 sections, 8,529c, `comfy` alone over
+`instructionsCap` (2,033c, truncation marker set). `research/toolcode/v13_mcp_live.txt` is the
+full dump; `research/toolcode/measure_v13_mcp_live.mjs` regenerates it and writes nothing but
+its own `--out` file.
+
+### Wire `tools[]` (native presentation)
+
+Config sweep over the biggest `tools[]` payloads in the same logs
+(`minChars` / `descriptionCap` / `nestedDescriptionCap`):
+
+| config | 35 tools | 77 tools (comfy) | 333 tools |
+| --- | --- | --- | --- |
+| 1200/200/100 (defaults) | −11% | −42% | −11% |
+| **600/160/80 (recommended)** | **−24%** | **−52%** | **−20%** |
+| 400/120/60 | −31% | −57% | −25% |
+
+Live: core 38 tools 32,153 → 24,646c (−23.3%), comfy 39 tools 61,736 → 20,072c
+(−67.5%), a 35-tool session's whole wire 31,140 → 23,633c (−24.1%), with 0.1–0.3%
+residual over-cap prose.
+
+Those captures are 0.1 traffic. The shrink is a transform over the schemas, not over a
+carrier, so on dsh 0.2 the identical pass at `describe()` time emits byte-for-byte the same
+schemas — pinned by the integration suite on both harnesses rather than by a second capture.
+
+### Automated suites, re-run against the installed harness
+
+Run the same day as the byte-level numbers above, on the box that produced them
+(dsh 0.1.7-rc.2, `DSH_ROOT` pointed at the installed package, Node 22):
+
+```
+test/wire.test.mjs       18 tests, 18 pass, 0 fail   (no harness: four pinned payloads)
+test/sdk-slim.test.mjs   13 tests, 13 pass, 0 fail   (no harness: pure text transforms)
+test/pi.test.mjs         14 tests, 14 pass, 0 fail   (no harness: stubbed ExtensionAPI)
+test/unit.test.mjs       41 tests, 37 pass, 0 fail, 4 skipped (real cordis universe; the
+                                                      skips are the executor-contract
+                                                      cases, which only exist on dsh 0.2)
+npm run test:hermes       26 tests, OK, 0.012 s       (Python standard library only)
+npm run test:parity       js and python agree on 4 payloads, 218 lines
+```
+
+82 of 86 collected tests pass locally, and the four skips are a harness-version fact rather
+than a gap. CI closes it: the pure matrix runs on Node 22.15 / 22.x / 24.x with no install
+at all, a parity job runs the Python port plus the cross-language comparison, and the
+integration job runs the full suite twice — against the pinned `0.1.7-rc.2` and against
+`latest` — both hard gates, so the 0.2 executor path is exercised where the skips cannot
+hide it.
+
+The live-log tool reports the same state from the other side. `npm run measure` decodes the
+zstd session logs and prints one row per assembly; the newest one here reads:
+
+```
+12-01T13:04  a689b517  ptc   1 tool | wire 2124->2124 0.0% | instr 8529->8529 0.0%
+                | decl 78174->78174 0.0% | fingerprints prose=1 slim=1 note=1 stub=1
+                | 429 declarations, 397 MCP, 397 on one line | prefix 94515c
+```
+
+The four fingerprint columns are the shrink markers found in the served bytes, so the row
+says the shrink is in force without trusting a config file. The `decl -> prosecap` pair
+reads 0.0% because that column compares bytes that were already shrunk at assembly time —
+the endpoints for those bytes are the sidecar numbers above, which is precisely why
+`statsFile` was added. `--replay=<file>` sizes a captured section offline and sweeps a
+config against it with no restart.
 
 ## Install
 
@@ -281,73 +502,6 @@ and widens the win at once, because the mount is an ancestor of every agent.
 plugins list renders, localized), `icon.svg` the tile icon, and `package.json` exports
 `./locale/*.json` and `./package.json` so the host can resolve them through the package
 export map. Without them the row still lists, under the raw package name.
-
-## Other harnesses: pi and Hermes
-
-The shrink is not a dsh concept with dsh plumbing bolted on. Since v0.6 the part
-that decides what to cut lives in [`lib/wire.js`](./lib/wire.js), which walks a
-*provider request payload* rather than a section registry, and knows the three
-shapes a payload comes in (OpenAI chat, OpenAI Responses, Anthropic — plus where a
-system prompt hides: a `role: system` message, an `instructions` field, or a
-`system` list of text blocks). Everything below is that one module wearing a
-harness's clothes; `npm run test:parity` proves the Python port still produces
-byte-identical output.
-
-### pi (`@earendil-works/pi-coding-agent`)
-
-`package.json` advertises [`extensions/toolscode.mjs`](./extensions/toolscode.mjs)
-under `pi.extensions`, so `pi install github:supakiat-debug/dsh-plugin-toolscode`
-picks it up, and pi loads extensions with `jiti` — no build step, and no
-`@earendil-works/pi-*` import in the file, because pi provides those and a plugin
-that imports its host's internals breaks when they move.
-
-pi has no pre-request hook that can replace `tools[]`, so the adapter uses the two
-levers it does have, and they are better ones for being narrower:
-
-- **`prepareLoadout` on a carrier tool** rewrites declarations before the provider
-  sees them. The carrier is a no-argument `toolscode` tool whose `execute` prints
-  what the shrink did — declarations before/after, which tools shrank, what the
-  prompt inputs cost — because a shrink you cannot interrogate is a shrink you
-  cannot tune.
-- **`before_agent_start`** caps the *prompt inputs* — `toolSnippets[name]`,
-  `toolGuidelines[name]`, `promptGuidelines[]` — which pi turns into its `tools`
-  and `rules` system sections, and which are where the real per-tool prose sits.
-  `sections.docs` can be replaced, or set to a single space to blank it: pi copies
-  a custom section only `if (content)`, so `''` is silently ignored and a space is
-  the only way to remove a block you do not want.
-- **`before_provider_request`** is available for a raw payload rewrite and is wired
-  to `shrinkWirePayload` behind `wire: true`, off by default: it is the fallback,
-  not the plan, and a rewrite there is invisible to `ctx.getSystemPrompt()`.
-
-Config: `~/.pi/agent/toolscode.json`, then `./.pi/toolscode.json`, then
-`TOOLSCODE_ENABLED` / `TOOLSCODE_DROP` / `TOOLSCODE_DESCRIPTION_CAP` / `TOOLSCODE_WIRE`.
-
-Two pi-specific rules the adapter follows, both measured rather than assumed:
-
-- **It writes no descriptions when `codemode` is in the loadout.** pi's PTC is
-  `codemode`, and its own `prepareLoadout` rewrites every callable tool's
-  description to append the `tools.x(args)` call form. pi collects hooks only from
-  active tools and merges them into one `descriptions` map, last writer wins — so
-  two shrinkers in one loadout is a coin toss on which prose the model reads.
-  `drop` still applies (hiding a declaration is not prose), and the carrier reports
-  `skipped for codemode; use codemode.inlineBudget` because pi's own knob is the
-  right one there.
-- **A tool cannot be unregistered, only hidden**, so `drop` maps to
-  `hiddenDeclarations` and the tool stays callable by anything that already knows
-  it — same honesty rule as `drop` on dsh, which is why the report names every
-  removal.
-
-### Hermes Agent (`hermes-agent`)
-
-[`adapters/hermes/`](./adapters/hermes/README.md) is the same shrink as an
-`llm_request` middleware — the only hook in Hermes whose return value replaces the
-request — plus a standard-library Python port of `lib/wire.js` and
-`lib/shrink.js`. Read that directory before turning it on: Hermes already defers
-its own tool catalog (`tools.tool_search`) and caps its skill index
-(`skills.index_desc_limit`), and the descriptions of its `tool_search` bridge tools
-and `execute_code` embed a *generated tool list*, which is why they are excluded by
-default. The win on Hermes is the prose Hermes does not manage: MCP tools,
-third-party plugin tools, your own `register_tool` definitions.
 
 ## Configure
 
@@ -459,100 +613,72 @@ policy changes (sandbox mode, approval answers), so prose you write for today's 
 freezes yesterday's into every later prompt. The harnesses' own wording is short already;
 if you still override it, override the constant sentences and keep the values.
 
-## How it works
+## Other harnesses: pi and Hermes
 
-Four public-API mechanisms. No core patches, **no registry mutation**.
+The shrink is not a dsh concept with dsh plumbing bolted on. Since v0.6 the part
+that decides what to cut lives in [`lib/wire.js`](./lib/wire.js), which walks a
+*provider request payload* rather than a section registry, and knows the three
+shapes a payload comes in (OpenAI chat, OpenAI Responses, Anthropic — plus where a
+system prompt hides: a `role: system` message, an `instructions` field, or a
+`system` list of text blocks). Everything below is that one module wearing a
+harness's clothes; `npm run test:parity` proves the Python port still produces
+byte-identical output.
 
-1. **Assembly-time wire shrink.** `dsh-system-prompt` builds the final request header —
-   sections, contexts *and* `tools[]` — *before* running the `system-prompt/assemble`
-   waterfall. A post-order listener (`after next()`) maps every tool whose JSON exceeds
-   `minChars` through `shrinkToolSchema`: prose annotations are capped or dropped, while
-   every structural keyword (`type`, `properties`, `required`, `enum`, `const`, bounds,
-   `$ref`) is copied byte-for-byte, so validation semantics and provider-side strict modes
-   are untouched.
+### pi (`@earendil-works/pi-coding-agent`)
 
-   This works regardless of which scope layer registered the tools — which matters: in a
-   web deployment the root-plane tool rows are often `disabled: true` and every preset
-   mounts its own, so tools live in the preset's standing layer and are invisible to
-   global-registry tricks (the first shadow-registration design measured exactly −0%
-   because of this). The assembly is the one place every visible tool passes through,
-   whatever its origin.
+`package.json` advertises [`extensions/toolscode.mjs`](./extensions/toolscode.mjs)
+under `pi.extensions`, so `pi install github:supakiat-debug/dsh-plugin-toolscode`
+picks it up, and pi loads extensions with `jiti` — no build step, and no
+`@earendil-works/pi-*` import in the file, because pi provides those and a plugin
+that imports its host's internals breaks when they move.
 
-    From dsh 0.2 presentation moved out of `ToolsService` into a mountable tool executor
-   (`tools.mode` is `z.never()`), so `tools[]` no longer enters this carrier at all — the
-   shrink moves with it. With `executor: wrap` the plugin registers a wrapper over the
-   executor the scope already selected: `describe()` runs exactly the pass above over what
-   the inner executor returns, `execute()` delegates untouched, and the bytes the model
-   reads are the same bytes either way. When to turn it on, and why it refuses to shadow a
-   PTC executor, is in [The executor contract](#the-executor-contract-dsh-0-2).
+pi has no pre-request hook that can replace `tools[]`, so the adapter uses the two
+levers it does have, and they are better ones for being narrower:
 
-2. **Section shrink.** In the same waterfall `mcp:*` sections are truncated to
-   `instructionsCap`, and — when `sdkDescriptionCap` is set — the `tools:sdk` section goes
-   through `shrinkSdkSection`, which rewrites every JSDoc block longer than
-   `sdkBlockMinChars`: summary capped, `@param` / `@returns` lines capped (the parameter
-   name and the ` - ` separator survive), `@example` bodies dropped. Strip the comments
-   from the result and you get the input back byte-for-byte — that structural invariant is
-   a unit test, not a promise. `run_code`, the PTC transport itself, is never shrunk.
+- **`prepareLoadout` on a carrier tool** rewrites declarations before the provider
+  sees them. The carrier is a no-argument `toolscode` tool whose `execute` prints
+  what the shrink did — declarations before/after, which tools shrank, what the
+  prompt inputs cost — because a shrink you cannot interrogate is a shrink you
+  cannot tune.
+- **`before_agent_start`** caps the *prompt inputs* — `toolSnippets[name]`,
+  `toolGuidelines[name]`, `promptGuidelines[]` — which pi turns into its `tools`
+  and `rules` system sections, and which are where the real per-tool prose sits.
+  `sections.docs` can be replaced, or set to a single space to blank it: pi copies
+  a custom section only `if (content)`, so `''` is silently ignored and a space is
+  the only way to remove a block you do not want.
+- **`before_provider_request`** is available for a raw payload rewrite and is wired
+  to `shrinkWirePayload` behind `wire: true`, off by default: it is the fallback,
+  not the plan, and a rewrite there is invisible to `ctx.getSystemPrompt()`.
 
-3. **Declaration slimming** (`lib/sdk-slim.js`, v0.2). The prose caps cannot reach the
-   declarations, and with MCP servers attached the declarations dominate: 349 MCP tools
-   cost 109k of a 157k character prompt. `slimEntries()` rewrites matched entries one per
-   line (`table`) or strips their comments (`lines`), keeping tool names, argument names
-   and types intact; `stubOutputMap()` collapses `ToolOutputMap` to
-   `[toolName: string]: JsonValue | undefined`. Both are pure, opt-in and idempotent, and
-   the renderer's own text between entries is never touched, so entries outside the
-   include list stay byte-identical. What the compact table stops spelling out — the MCP
-   result envelope, the disclosure path — is said once, in a 457-character note appended to
-   the section (`sdkSlimMarker: false` drops it).
+Config: `~/.pi/agent/toolscode.json`, then `./.pi/toolscode.json`, then
+`TOOLSCODE_ENABLED` / `TOOLSCODE_DROP` / `TOOLSCODE_DESCRIPTION_CAP` / `TOOLSCODE_WIRE`.
 
-4. **Self-heal via `tools/post-execute`.** The plugin remembers the real wire schemas it
-   shrank (refreshed every assembly). A thrown `ToolArgsError` is normalized by dispatch
-   into an error result carrying `error.info.name` and *still flows through post-execute*;
-   the listener blocks it with the original violations plus the full real parameter schema
-   attached. Scope-filtered dispatch means the listener only sees calls made by agents
-   under the mount scope. A tool whose *declaration* was slimmed is rescued the same way:
-   an argument-shaped rejection — including the plain error objects MCP servers return,
-   which never carry `ToolArgsError` — is answered with the live registry schema, or with
-   the stored original declaration when the registry is out of reach. Runtime failures (a
-   server that is simply down) are left exactly as they are, and `sdkSlimHeal: false`
-   switches the rescue off. On dsh 0.2 the arguments are rejected inside the pipeline, ahead
-   of dispatch, and the normalized `ToolArgsError` still arrives on this hook (verified
-   against 0.2.2-rc.1) — armed by `describe()` instead of the assembly.
+Two pi-specific rules the adapter follows, both measured rather than assumed:
 
-### The executor contract (dsh 0.2)
+- **It writes no descriptions when `codemode` is in the loadout.** pi's PTC is
+  `codemode`, and its own `prepareLoadout` rewrites every callable tool's
+  description to append the `tools.x(args)` call form. pi collects hooks only from
+  active tools and merges them into one `descriptions` map, last writer wins — so
+  two shrinkers in one loadout is a coin toss on which prose the model reads.
+  `drop` still applies (hiding a declaration is not prose), and the carrier reports
+  `skipped for codemode; use codemode.inlineBudget` because pi's own knob is the
+  right one there.
+- **A tool cannot be unregistered, only hidden**, so `drop` maps to
+  `hiddenDeclarations` and the tool stays callable by anything that already knows
+  it — same honesty rule as `drop` on dsh, which is why the report names every
+  removal.
 
-0.2 turned tool presentation into a mountable service: `ctx.tools.setExecutor(executor)`
-takes an object with `describe(definitions)` and `execute(batch)` — one executor per scope —
-and `selectExecutor(scope)` answers with the nearest one walking up the scope chain. The
-plugin's wrapper is that object with a shrink in the middle, and it mounts only when asked:
+### Hermes Agent (`hermes-agent`)
 
-- `executor: 'wrap'` (default `'off'`, which is all dsh 0.1 needs) resolves the executor the
-  mount scope selects and registers a wrapper over it on the plugin's own scope, so **the row
-  has to mount below the executor row**. In the real deployment the executor is the profile
-  default and this bundle's row is a profile patch: nearer to the agents, so the wrapper
-  serves them and every scope under them, while an agent that resolves a different executor
-  keeps that executor's contract.
-- The wrapper presents no sections of its own and refuses to replace an executor that does.
-  A PTC executor owns `tools:ptc-only` and `tools:sdk`, and an executor's section renders only
-  while it is the selected one — shadow it and the very section this plugin shrinks goes blank
-  for exactly the agents the wrapper was meant to help, traded away for a wire that in PTC mode
-  carries nothing but `run_code`. So: `wrap` where the native executor presents, `off` where a
-  PTC executor does, and the plugin logs that reasoning instead of overriding it.
-- `execute()` is a pure delegate. The pipeline emits `tools/post-execute` for every call it
-  ran, including the ones it rejected itself, so self-heal needs no second path — only the
-  real schemas, which `describe()` now hands it exactly as the assembly used to.
-- Every refusal is a warning, never a throw: no executor in the composition, an executor that
-  owns sections, a scope already carrying a wrapper (the first stays in charge), a harness
-  without the contract at all. A plugin that throws at mount takes the agent down with it.
-
-The shrink inside the wrapper is the same pure `shrinkToolSchema` pass, so it is as
-byte-stable as the assembly one — a test assembles twice and compares bytes.
-
-**Determinism contract.** Every transform is a pure function of the assembled input, so
-caches stay warm and a restart mid-conversation does not re-price the history. Reading an
-uninjected service off `ctx` throws in cordis rather than returning `undefined`, which is
-why the plugin declares `inject: ['systemPrompt', 'tools']` and keeps every registry
-lookup inside a `try`.
+[`adapters/hermes/`](./adapters/hermes/README.md) is the same shrink as an
+`llm_request` middleware — the only hook in Hermes whose return value replaces the
+request — plus a standard-library Python port of `lib/wire.js` and
+`lib/shrink.js`. Read that directory before turning it on: Hermes already defers
+its own tool catalog (`tools.tool_search`) and caps its skill index
+(`skills.index_desc_limit`), and the descriptions of its `tool_search` bridge tools
+and `execute_code` embed a *generated tool list*, which is why they are excluded by
+default. The win on Hermes is the prose Hermes does not manage: MCP tools,
+third-party plugin tools, your own `register_tool` definitions.
 
 ## Verifying
 
@@ -576,8 +702,6 @@ lists. Nothing is opened, written or failed at when the key is null; a write fai
 and stops, never inside an assembly. It exists because the console of an elevated `dsh web` is
 not readable from another process (UIAutomation exposes only the visible viewport of conhost,
 and `SendMessage`/`PostMessage` from a lower-integrity process are dropped), so a log line can
-be a measurement only when somebody can read it.
-
 be a measurement only when somebody can read it.
 
 `statsDumpRaw: true` (or `TOOLSCODE_STATS_RAW=1`) adds one companion file: the SDK section as DSH
@@ -614,8 +738,10 @@ dependencies.
 ## Tests
 
 ~~~sh
-npm test           # 82 tests: 37 integration against a real cordis universe (4 skip on 0.1),
-                   # 18 wire, 13 pure sdk-slim, 14 pi — no dsh needed for the last three
+npm test           # 86 collected, 82 pass: 41 integration against a real cordis universe
+                   # (37 pass, 4 skipped on dsh 0.1), 18 wire, 13 pure sdk-slim, 14 pi.
+                   # Point DSH_ROOT at an @deepseek-ai/dsh install to run the
+                   # integration suite; the other three need no harness at all.
 npm run test:pure  # wire + sdk-slim + pi only — the three suites that need no harness
 npm run test:integration # the integration suite alone, against a real cordis universe
 npm run test:pi    # the pi adapter against a stubbed ExtensionAPI
@@ -671,7 +797,7 @@ matrix without any install, and the full suite against the published harness pac
   opt-in rather than automatic on purpose — it takes over a presentation the deployment
   mounted, and silently re-plumbing someone else's is not a plugin's call. Turn it on per
   scope, and not where a PTC executor presents (it owns the sections; see
-  [The executor contract](#the-executor-contract-dsh-0-2)). Everything section-shaped works
+  [The executor contract](#the-executor-contract-dsh-02)). Everything section-shaped works
   unchanged on both harnesses, and that is where the measured win lives: `mcp:*` instructions,
   SDK prose, the declaration slim, and self-heal of a rejected call — the harness's own
   argument rejection still reaches `tools/post-execute` on 0.2.
@@ -787,7 +913,50 @@ plugin is safe to point at a 333-tool prompt.
   Hermes itself cannot be installed onto, which is exactly why they are written that way.
   Neither adapter needs the dsh peers; all three are marked optional.
 
+## Patch notes
+
+Full history in [CHANGELOG.md](./CHANGELOG.md); this is what each release changed and what
+it bought. The version behind every number in this file is **0.6.2**.
+
+- **0.6.2 (2026-12-02)** — `statsDumpRaw` keeps the un-shrunk `tools:sdk` text beside the
+  sidecar line, which turned the headline cost from a scaled estimate into a measured
+  number: 281,441c, not the 239,589c a per-entry mean implied (14.9% low). The deployed
+  figures in this README became the measured ones, and the per-server split showed one
+  server at 46.6% of the section on its own.
+- **0.6.1 (2026-12-01)** — `statsFile`: one JSON line per changed assembly, carrying the
+  true endpoints (`sdkRawChars` / `sdkServedChars` / `sdkSavedChars`) a console line
+  cannot carry, because the console of an elevated `dsh web` is not readable from another
+  process. Also documented, and now asserted by a test, that the logged pair is per stage
+  rather than endpoint to endpoint.
+- **0.6.0 (2026-11-25)** — the shrink stopped being a dsh concept. `lib/wire.js` walks a
+  provider request payload in the three shapes it arrives in (OpenAI chat, OpenAI
+  Responses, Anthropic), which is what made the pi adapter and the Hermes adapter the
+  same module in different clothes — plus a standard-library Python port and the
+  `test:parity` gate that keeps the two byte-identical.
+- **0.5.1 (2026-11-22)** — PTC is detected from what the harness serves, never from
+  config: a native agent beside a PTC one under the same mount keeps every paragraph it
+  was given.
+- **0.5.0 (2026-11-22)** — `ptcDropSections` / `ptcSectionText`. The harness was spending
+  7,677 chars telling the model to call tools its own 180-char rule forbade, ordered
+  after that rule (43:1). Removing the contradiction is the best value-per-character
+  change this plugin has shipped: every argument those sections win is an `UNKNOWN_TOOL`.
+- **0.4.0 (2026-11-19)** — `drop` takes a redundant tool off the wire, and off the PTC
+  declarations; `sectionText` / `contextText` serve your own summary of a paragraph the
+  harness owns.
+- **0.3.0 (2026-11-18)** — dsh 0.2 moved tool presentation into a mountable executor, so
+  the wire shrink moved with it: `executor: wrap` wraps the executor the scope already
+  selected and declines one that owns prompt sections.
+- **0.2.1 (2026-11-18)** — survived the 0.2 executor contract: arguments are rejected
+  inside the pipeline now, and the normalized error still reaches `tools/post-execute`,
+  which is all self-heal needs.
+- **0.2.0 (2026-11-13)** — the declaration *layout*: `sdkSlimInclude` / `sdkSlimStyle` /
+  `sdkSlimDocCap` collapse matched declarations to one line each, `sdkOutputMap: stub`
+  folds every result typing into one index signature, the 457-char note says what stopped
+  being spelled out, and `sdkSlimHeal` answers a rejected slimmed tool with the real
+  contract. This is the release that made the 60%-of-window case 19%.
+- **0.1.0 (2026-10-22)** — the first shape: assembly-time caps on wire descriptions and
+  MCP instruction sections, plus self-heal through `tools/post-execute`.
+
 ## License
 
 MIT — see [LICENSE](./LICENSE).
-
