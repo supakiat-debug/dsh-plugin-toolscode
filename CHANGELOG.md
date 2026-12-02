@@ -4,6 +4,36 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-02
+
+### Added
+
+- `statsDumpRaw` (default `false`) — with `statsFile` armed, also keep the `tools:sdk` section
+  exactly as DSH rendered it, before any of this plugin's stages, in `<statsFile>.raw.txt` (latest
+  assembly wins). The sidecar line says how many characters the un-shrunk declaration block cost;
+  this is the text that number was measured on, so the cost can be split per MCP server afterwards
+  instead of surviving as one number. `TOOLSCODE_STATS_RAW=1` arms it for one boot. With no
+  `statsFile` path there is no name to give the dump, so nothing is written.
+
+## [0.6.1] - 2026-12-01
+
+### Added
+
+- `statsFile` (default `null`) — append one JSON line per *changed* assembly to a JSONL
+  sidecar, so the accounting this plugin already does survives reaching a terminal nobody can
+  read. The record carries the SDK section's true endpoints (`sdkRawChars` before any of its
+  three stages, `sdkServedChars` after all of them, `sdkSavedChars`), the log line's per-stage
+  pair as `sdkStageChars`, `promptChars`, declaration counts split core/MCP, the served wire
+  bytes, and the drop lists. `TOOLSCODE_STATS_FILE` overrides the key at mount, which arms it
+  for a single boot with no config edit.
+
+### Documented
+
+- The console line's `SDK section A -> B` pair is per stage, not endpoints: a section touched
+  by two stages is counted twice on the left, and `B` is the text before `sdkSlimMarker` appends
+  its note, so the delta overstates the saving by exactly that note. Both facts are now asserted
+  by the integration suite, and the sidecar is the number to measure from.
+
 ## [0.6.0] - 2026-11-25
 
 The shrink was a dsh plugin with dsh plumbing. This lifts the part that decides

@@ -28,7 +28,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { execSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 // Locate the dsh install, in order: DSH_ROOT, a local/hoisted node_modules install
@@ -909,4 +910,130 @@ test('a deployment serving the SDK with no rule section is not PTC on either har
   }
 })
 
+// ---------- v0.6.1: statsFile, the assembly accounting as a JSONL sidecar ----------
 
+/** A fresh directory per test, so line counts mean what they say. */
+const statsDir = () => mkdtempSync(join(tmpdir(), 'toolscode-stats-'))
+
+/** Parse a stats file the way a measurement script would: one record a line. */
+const readStats = (file) => readFileSync(file, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+
+test('statsFile: exact SDK endpoints, one line per changed assembly', async () => {
+  // Both SDK stages bite here (prose caps then slimming), which is exactly the
+  // case where the log line's accumulator counts a section twice. The sidecar
+  // must carry the endpoints, not that sum, or 'what would this cost without
+  // the plugin' comes out wrong.
+  const file = join(statsDir(), 'assemblies.jsonl')
+  // The caps are lowered so the prose stage bites on this fixture as well as
+  // the slimming stage: two stages over one section is the double-count this
+  // sidecar exists to avoid, and the marker note is the other half of it (the
+  // log line accounts the slimmed text before the note is appended, so its
+  // delta overstates the saving by exactly the note).
+  const { root, agentKey, toolsRow } = await slimSetup({ ...slimConfig, sdkDescriptionCap: 40, sdkTagCap: 20, sdkBlockMinChars: 40, statsFile: file })
+  const assembly = await root.systemPrompt.assemble({ scope: agentKey })
+  const served = assembly.sections.find((s) => s.name === 'tools:sdk').text
+  const lines = readStats(file)
+  assert.equal(lines.length, 1, 'one changed assembly, one line')
+  const rec = lines[0]
+  assert.ok(Date.parse(rec.time) > 0, 'the line is timestamped')
+  assert.equal(typeof rec.ptc, 'boolean')
+  assert.equal(rec.sdkRawChars, sdkGenerated.length, 'raw is the section before any of its stages')
+  assert.equal(rec.sdkServedChars, served.length, 'served is exactly what ships')
+  assert.equal(rec.sdkSavedChars, sdkGenerated.length - served.length)
+  assert.ok(rec.sdkStageChars[0] > rec.sdkRawChars, 'two stages must make the per-stage sum overshoot the endpoint: ' + JSON.stringify({ stage: rec.sdkStageChars, raw: rec.sdkRawChars, served: rec.sdkServedChars }))
+  // The console line's own delta, reconstructed: it telescopes to
+  // raw - slimmed-before-the-note, so it reports one note too much saved.
+  const consoleDelta = rec.sdkStageChars[0] - rec.sdkStageChars[1]
+  assert.equal(rec.sdkSavedChars, consoleDelta - pluginModule.SDK_SLIM_NOTE.length,
+    'the console delta overstates the saving by exactly the appended note: ' + JSON.stringify({ stage: rec.sdkStageChars, raw: rec.sdkRawChars, served: rec.sdkServedChars }))
+  assert.ok(rec.sdkServedChars < rec.sdkRawChars, 'the fixture must actually shrink')
+  assert.ok(rec.promptChars >= rec.sdkServedChars, 'the prompt total covers the section')
+  assert.ok(rec.sdkMembers > 0 && rec.sdkMcpMembers > 0 && rec.sdkMcpMembers < rec.sdkMembers, 'member counts split core/MCP: ' + JSON.stringify([rec.sdkMembers, rec.sdkMcpMembers]))
+  assert.ok(rec.wireServedChars > 0 && Array.isArray(rec.wireSchemaChars) && rec.wireSchemaChars[1] <= rec.wireSchemaChars[0])
+  assert.ok(Array.isArray(rec.wireDropped) && Array.isArray(rec.sdkDroppedDeclarations))
+  // Unchanged inventory -> the dedupe holds: no new line, and no rewrite of the
+  // file, which is what keeps a long-running server's sidecar readable.
+  await root.systemPrompt.assemble({ scope: agentKey })
+  assert.equal(readStats(file).length, 1, 'an identical assembly must not add a line')
+  // A tool arriving later (an MCP connect) is a different inventory: new line.
+  toolsRow.register(makeBigTool('late-mcp-tool'))
+  await root.systemPrompt.assemble({ scope: agentKey })
+  const after = readStats(file)
+  assert.equal(after.length, 2, 'a changed inventory must add exactly one line')
+  assert.ok(after[1].wireServedChars > rec.wireServedChars, 'and the line must reflect it')
+})
+
+test('statsFile: off by default, and the environment arms it for one boot', async () => {
+  const quietDir = statsDir()
+  const armed = join(statsDir(), 'from-env.jsonl')
+  const saved = process.env.TOOLSCODE_STATS_FILE
+  try {
+    const off = await slimSetup(slimConfig)
+    await off.root.systemPrompt.assemble({ scope: off.agentKey })
+    assert.equal(existsSync(join(quietDir, 'never-written.jsonl')), false, 'no key, no file')
+    process.env.TOOLSCODE_STATS_FILE = armed
+    const on = await slimSetup(slimConfig)
+    await on.root.systemPrompt.assemble({ scope: on.agentKey })
+    assert.equal(readStats(armed).length, 1, 'the env path is read at mount, before config')
+    delete process.env.TOOLSCODE_STATS_FILE
+    const after = await slimSetup(slimConfig)
+    await after.root.systemPrompt.assemble({ scope: after.agentKey })
+    assert.equal(readStats(armed).length, 1, 'a mount without the env stays silent')
+  } finally {
+    if (saved === undefined) delete process.env.TOOLSCODE_STATS_FILE
+    else process.env.TOOLSCODE_STATS_FILE = saved
+  }
+})
+
+test('statsFile: config validation', () => {
+  assert.throws(() => plugin.apply({}, { statsFile: 123 }), /statsFile must be a path string or null/)
+  assert.throws(() => plugin.apply({}, { statsFile: '' }), /statsFile must be a path string or null/)
+  assert.throws(() => plugin.apply({}, { statsFile: '   ' }), /statsFile must be a path string or null/)
+  assert.throws(() => plugin.apply({}, { statsFiles: 'x.jsonl' }), /unknown config key/)
+  assert.throws(() => plugin.apply({}, { statsDumpRaw: 'yes' }), /statsDumpRaw must be a boolean/)
+})
+
+test('statsDumpRaw: the un-shrunk section lands beside the sidecar, only when armed', async () => {
+  // The JSONL line is one number; this file is the text that number was
+  // measured on, which is what lets a measurement split the un-shrunk cost per
+  // MCP server. It has to be byte-exact, or the split is a fiction.
+  const file = join(statsDir(), 'assemblies.jsonl')
+  const { root, agentKey } = await slimSetup({ ...slimConfig, statsFile: file, statsDumpRaw: true })
+  await root.systemPrompt.assemble({ scope: agentKey })
+  const raw = readFileSync(file + '.raw.txt', 'utf8')
+  assert.equal(raw, sdkGenerated, 'the dump is the section before any stage, byte for byte')
+  const rec = readStats(file)[0]
+  assert.equal(rec.sdkRawChars, raw.length, 'the line and the dump agree on the size')
+  assert.ok(raw.length > rec.sdkServedChars, 'and the dump is the bigger, un-shrunk text')
+
+  // statsFile alone stays a single file: a measurement that only wants the
+  // numbers must not find a 200 KB text dump appearing beside it.
+  const plain = join(statsDir(), 'plain.jsonl')
+  const off = await slimSetup({ ...slimConfig, statsFile: plain })
+  await off.root.systemPrompt.assemble({ scope: off.agentKey })
+  assert.equal(existsSync(plain + '.raw.txt'), false, 'statsFile alone does not write the dump')
+
+  // The environment arms both halves for one boot, config untouched.
+  const envFile = join(statsDir(), 'from-env.jsonl')
+  const savedFile = process.env.TOOLSCODE_STATS_FILE
+  const savedRaw = process.env.TOOLSCODE_STATS_RAW
+  try {
+    process.env.TOOLSCODE_STATS_FILE = envFile
+    process.env.TOOLSCODE_STATS_RAW = '1'
+    const on = await slimSetup(slimConfig)
+    await on.root.systemPrompt.assemble({ scope: on.agentKey })
+    assert.ok(existsSync(envFile + '.raw.txt'), 'TOOLSCODE_STATS_RAW arms the dump for one boot')
+    delete process.env.TOOLSCODE_STATS_RAW
+    const second = join(statsDir(), 'second.jsonl')
+    process.env.TOOLSCODE_STATS_FILE = second
+    const offAgain = await slimSetup(slimConfig)
+    await offAgain.root.systemPrompt.assemble({ scope: offAgain.agentKey })
+    assert.equal(readStats(second).length, 1, 'the sidecar still writes with the env set')
+    assert.equal(existsSync(second + '.raw.txt'), false, 'dropping TOOLSCODE_STATS_RAW drops the dump')
+  } finally {
+    if (savedFile === undefined) delete process.env.TOOLSCODE_STATS_FILE
+    else process.env.TOOLSCODE_STATS_FILE = savedFile
+    if (savedRaw === undefined) delete process.env.TOOLSCODE_STATS_RAW
+    else process.env.TOOLSCODE_STATS_RAW = savedRaw
+  }
+})

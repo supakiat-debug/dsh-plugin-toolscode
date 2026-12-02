@@ -74,6 +74,45 @@ With MCP servers off nothing matches `sdkSlimInclude: ["mcp__*"]`, and the
 `ToolOutputMap` stub on its own, cleanly isolated. The stub is also the cheapest knob on
 a small deployment: 34 result typings for one line.
 
+### Live with all ten MCP servers mounted (1 ธ.ค. 2026)
+
+The capture above is the floor. This is the case the slim was built for, and the first one
+measurable on a running server: 10 MCP servers mounted, the config rows untouched, and the
+bytes read back out of the session log rather than recomputed — 429 declarations, 397 of them
+MCP, 78,174 chars of `tools:sdk` inside a 94,515-char prompt (24,872 tokens, 19.0% of 128k),
+every one of those 397 on a single line, `ToolOutputMap` a one-line stub, and the five dropped
+tools gone from the declarations as well. Re-applying the config to the served section returns
+those exact bytes (0 residual), which is the cache claim, observed.
+
+Two exact A/Bs, over real served sections kept on disk and hash-verified, pushed through the
+deployed pipeline stage by stage:
+
+| served with MCP on | `tools:sdk` | saved | same prompt unshrunk |
+| --- | --- | --- | --- |
+| 22 ต.ค., nothing shrunk — 374 declarations | 216,223 → **71,342** | **−67.0%** (≈38.1k tok/step) | 239,396c |
+| 1 พ.ย., v0.1 prose caps — 386 declarations | 140,694 → **73,147** | **−48.0%** (≈17.8k tok/step) | 162,062c |
+
+Stage split on the unshrunk bytes: `drop` −3,654, prose caps −79,186, `slim table` −27,054,
+`ToolOutputMap` stub −35,444, marker +457. Scaled to today's 429-declaration inventory the
+section would cost ≈239,589c, so what is being served now is **−67.4% (≈42.5k tokens a step)**
+and the whole prompt 255,930c → 94,515c: 51% of the window down to 19.0%. The scaled figure is
+an estimate (per-entry means of the unshrunk bytes × today's counts); the two rows above are not.
+
+Cross-check worth having: run the same pipeline over the 1 พ.ย. bytes with the `drop` row turned
+off and it returns 74,889 + 457 — the variant I figure from the sweep above, to the character. The
+recommended row and the live section are the same code path, not a simulation of it.
+
+Self-heal, first live capture — with MCP off it had nothing to catch. `get_cell` without `cell`
+and `doc_open` without `path` were rejected and came back carrying the tool's real JSON Schema:
+672c and 626c, 17–22 ms, no side effect. A PTC wire of one tool still gets the real contract
+back, once, on demand — which is what makes `unknown` affordable on the 302 of 397 MCP entries
+(76%) the renderer cannot type, instead of ~45.7k tokens of schema every step.
+
+The `mcp:*` instruction sections rode along: 9 sections, 8,529c, `comfy` alone over
+`instructionsCap` (2,033c, truncation marker set). `research/toolcode/v13_mcp_live.txt` is the
+full dump; `research/toolcode/measure_v13_mcp_live.mjs` regenerates it and writes nothing but
+its own `--out` file.
+
 ### Wire `tools[]` (native presentation)
 
 Config sweep over the biggest `tools[]` payloads in the same logs
@@ -98,7 +137,8 @@ schemas — pinned by the integration suite on both harnesses rather than by a s
 The harness renders an MCP tool's arguments as `unknown` whenever its JSON Schema uses a
 construct the SDK type renderer does not map — in practice `"type": ["string", "number"]`
 unions, which MCP servers emit freely and `jsonSchemaToTs` answers with `unknown`.
-**241 of the 349** MCP tools in that deployment render that way, so for them the
+**241 of the 349** MCP tools in that deployment render that way (live today, 10 servers and
+397 MCP declarations: **302, 76%**), so for them the
 description is all the declaration says. Keep `sdkSlimDocCap: 90` unless every server
 ships scalar-only schemas; `0` (variant H) is for boxes where the model already knows
 the servers by heart. Fixing the renderer upstream would shrink the section further on
@@ -323,6 +363,8 @@ mount only costs you the wire shrink.
     sdkOutputMap: keep         # 'stub' collapses ToolOutputMap to one index signature
     sdkSlimMarker: true        # append the 457-char note explaining what was dropped
     sdkSlimHeal: true          # answer an argument-shaped rejection of a slimmed tool
+    statsFile: null            # JSONL sidecar of the accounting below; TOOLSCODE_STATS_FILE overrides
+    statsDumpRaw: false        # with statsFile: also write <statsFile>.raw.txt, the un-shrunk section
 ~~~
 
 The shape deployed here (variant I above, −41.8% of the whole prompt with 10 MCP servers
@@ -495,6 +537,29 @@ boot) the plugin logs one line per change of state:
 ```
 toolscode: shrunk 39 tool schemas: 61736 -> 20072 chars (-67.5%); SDK section 140694 -> 75346 chars (-46.4%)
 ```
+
+Read that SDK pair as *per stage*, not as endpoints: the numbers add up once per stage that
+touched the section (drop, prose, slimming), so a section shrunk twice appears twice on the
+left, and the far end is the text *before* the note `sdkSlimMarker` appends. The delta therefore
+telescopes to raw minus the slimmed text — the saving plus one note (457 chars today), never the
+served size itself. "What would this cost without the plugin" needs the raw section, and only this
+side of the transform knows it. So: `statsFile` (or the `TOOLSCODE_STATS_FILE` environment variable, read at
+mount, which arms it for one boot without touching config) appends one JSON line per *changed*
+assembly — `sdkRawChars`/`sdkServedChars`/`sdkSavedChars` as endpoints, `sdkStageChars` as the
+pair above, plus `promptChars`, member counts split core/MCP, `wireServedChars`, and the drop
+lists. Nothing is opened, written or failed at when the key is null; a write failure warns once
+and stops, never inside an assembly. It exists because the console of an elevated `dsh web` is
+not readable from another process (UIAutomation exposes only the visible viewport of conhost,
+and `SendMessage`/`PostMessage` from a lower-integrity process are dropped), so a log line can
+be a measurement only when somebody can read it.
+
+be a measurement only when somebody can read it.
+
+`statsDumpRaw: true` (or `TOOLSCODE_STATS_RAW=1`) adds one companion file: the SDK section as DSH
+rendered it, before any stage, written to `<statsFile>.raw.txt` beside the sidecar. The line counts
+the un-shrunk block; that file is the block, which is what lets a measurement say where the bytes
+were spent rather than only how many. Latest assembly wins, and it stays unwritten — like the
+sidecar itself — unless both a path and the flag are present.
 
 With `executor: wrap` one more line is logged per scope, at mount rather than at assembly:
 
