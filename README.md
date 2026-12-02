@@ -11,8 +11,8 @@ touching argument validation, output validation, dispatch or the tool registry.
 
 Tool descriptions that read nicely in a GUI cost thousands of input tokens on **every
 model step**. With a few MCP servers attached they easily eat half a 128k window:
-measured on a 10-server deployment, 333 tools = 249k characters of declarations =
-**48.9% of the context before the first user message**.
+measured on a 10-server deployment, the block that carries them is 431 declarations =
+**281,441 characters = 78.7k tokens = 60.0% of a 128k window before the first user message**.
 
 The plugin mounts once (normally at the profile scope, so every preset and subagent
 inherits it) and shrinks, for exactly the agents composed under that mount:
@@ -74,15 +74,19 @@ With MCP servers off nothing matches `sdkSlimInclude: ["mcp__*"]`, and the
 `ToolOutputMap` stub on its own, cleanly isolated. The stub is also the cheapest knob on
 a small deployment: 34 result typings for one line.
 
-### Live with all ten MCP servers mounted (1 ธ.ค. 2026)
+### Live with all ten MCP servers mounted (1–2 ธ.ค. 2026)
 
 The capture above is the floor. This is the case the slim was built for, and the first one
 measurable on a running server: 10 MCP servers mounted, the config rows untouched, and the
-bytes read back out of the session log rather than recomputed — 429 declarations, 397 of them
-MCP, 78,174 chars of `tools:sdk` inside a 94,515-char prompt (24,872 tokens, 19.0% of 128k),
+bytes read back out of the session log rather than recomputed — 431 declarations, 397 of them
+MCP, 76,813 chars of `tools:sdk` inside a 94,428-char prompt (24,849 tokens, 19.0% of 128k),
 every one of those 397 on a single line, `ToolOutputMap` a one-line stub, and the five dropped
 tools gone from the declarations as well. Re-applying the config to the served section returns
 those exact bytes (0 residual), which is the cache claim, observed.
+
+One correction, because the first figure was quoted here: an earlier read of the same log said
+78,174c for this section. That slice ran past the slimming note into the guidance paragraph after
+it, which carries no heading of its own — the section stops at the note, 1,361c earlier.
 
 Two exact A/Bs, over real served sections kept on disk and hash-verified, pushed through the
 deployed pipeline stage by stage:
@@ -92,11 +96,32 @@ deployed pipeline stage by stage:
 | 22 ต.ค., nothing shrunk — 374 declarations | 216,223 → **71,342** | **−67.0%** (≈38.1k tok/step) | 239,396c |
 | 1 พ.ย., v0.1 prose caps — 386 declarations | 140,694 → **73,147** | **−48.0%** (≈17.8k tok/step) | 162,062c |
 
-Stage split on the unshrunk bytes: `drop` −3,654, prose caps −79,186, `slim table` −27,054,
-`ToolOutputMap` stub −35,444, marker +457. Scaled to today's 429-declaration inventory the
-section would cost ≈239,589c, so what is being served now is **−67.4% (≈42.5k tokens a step)**
-and the whole prompt 255,930c → 94,515c: 51% of the window down to 19.0%. The scaled figure is
-an estimate (per-entry means of the unshrunk bytes × today's counts); the two rows above are not.
+What the section costs unshrunk is no longer an estimate. `statsFile` + `statsDumpRaw` (under
+Verifying) keep both endpoints and the unshrunk text itself, measured on the 2 ธ.ค. assembly:
+**281,441c → 76,813c, −72.7%**, stage by stage `drop` −3,654, prose caps −129,356,
+`slim table` −31,155, `ToolOutputMap` stub −40,920, marker +457 — and re-applying the deployed
+rows to that dump reproduces the section the session log holds, byte for byte. The whole prompt
+is 299,056c → 94,428c: **60.0% of a 128k window before the first user message down to 19.0%**,
+53.8k tokens a step. The scaled estimate this replaces (≈239,589c, per-entry means of the 22 ต.ค.
+bytes) was 14.9% low, and the per-server split below is why a mean hides.
+
+| server | declarations | unshrunk | served | share of unshrunk |
+| --- | --- | --- | --- | --- |
+| pdfcraft | 432 | 129,856 | 29,898 | 46.6% |
+| comfy | 78 | 48,399 | 6,143 | 17.4% |
+| (core tools) | 74 | 31,201 | 17,831 | 11.2% |
+| blender | 24 | 17,836 | 1,733 | 6.4% |
+| effectcraft | 54 | 15,863 | 4,285 | 5.7% |
+| gridcraft | 44 | 8,523 | 3,009 | 3.1% |
+| photocraft | 52 | 8,186 | 3,407 | 2.9% |
+| wordcraft | 36 | 6,639 | 2,503 | 2.4% |
+| soundcraft | 34 | 4,802 | 2,453 | 1.7% |
+| filmcraft | 34 | 4,576 | 2,294 | 1.6% |
+| laya | 6 | 2,888 | 431 | 1.0% |
+
+Declarations plus result typings, read out of the dump and out of the served section. One server
+is 46.6% of the section on its own, so a mean over 431 declarations is a price nobody actually
+pays — and `include` is the lever that says so.
 
 Cross-check worth having: run the same pipeline over the 1 พ.ย. bytes with the `drop` row turned
 off and it returns 74,889 + 457 — the variant I figure from the sweep above, to the character. The
@@ -367,8 +392,8 @@ mount only costs you the wire shrink.
     statsDumpRaw: false        # with statsFile: also write <statsFile>.raw.txt, the un-shrunk section
 ~~~
 
-The shape deployed here (variant I above, −41.8% of the whole prompt with 10 MCP servers
-on, PTC preset):
+The shape deployed here (variant I above; on the 10-server PTC mount it measures −72.7% of
+the `tools:sdk` section, 60.0% of the window down to 19.0%, as just measured):
 
 ~~~yaml
     minChars: 600

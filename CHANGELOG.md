@@ -15,6 +15,14 @@ All notable changes to this project are documented here. The format follows
   instead of surviving as one number. `TOOLSCODE_STATS_RAW=1` arms it for one boot. With no
   `statsFile` path there is no name to give the dump, so nothing is written.
 
+### Documented
+
+- The deployed shape's headline numbers are measured now, not scaled: on the 10-server PTC mount
+  `tools:sdk` costs 281,441c unshrunk and 76,813c served (−72.7%), the whole prompt 299,056c →
+  94,428c (60.0% of a 128k window before the first user message down to 19.0%, 53.8k tokens a
+  step), and one MCP server accounts for 46.6% of the section on its own. Re-applying the
+  deployed rows to the raw dump reproduces the section the session log holds, byte for byte.
+
 ## [0.6.1] - 2026-12-01
 
 ### Added
