@@ -710,6 +710,19 @@ the un-shrunk block; that file is the block, which is what lets a measurement sa
 were spent rather than only how many. Latest assembly wins, and it stays unwritten — like the
 sidecar itself — unless both a path and the flag are present.
 
+On dsh >= 0.2 the sidecar has two authors and still one line per request. The waterfall no
+longer carries `tools[]` there — the executor contributes it after the waterfall, which is why
+`executor: wrap` exists at all — so the prompt half is measured where it always was, the wire
+half arrives from the wrapper's `describe()` (the moment those bytes actually go out), and the
+line is appended once both halves exist and their content differs from the last line written.
+Two consequences worth knowing: a deployment that only shrinks the wire, where the waterfall
+had nothing to report, now writes its line; and the line follows a *presented request*, so an
+assembly that is never sent writes nothing — nothing was served, so there was nothing to
+measure. The halves are paired per mount, not per agent, because `describe()` is never told
+which scope it presents: one mount serving several agents can pair one agent's sections with
+another's wire. On dsh 0.1, or wherever the wrapper was refused, the waterfall still carries
+the wire and writes the line itself, in the same key order it always used.
+
 With `executor: wrap` one more line is logged per scope, at mount rather than at assembly:
 
 ```
@@ -916,8 +929,17 @@ plugin is safe to point at a 333-tool prompt.
 ## Patch notes
 
 Full history in [CHANGELOG.md](./CHANGELOG.md); this is what each release changed and what
-it bought. The version behind every number in this file is **0.6.2**.
+it bought. The version behind every number in this file is **0.6.3**.
 
+- **0.6.3 (2026-12-02)** — the sidecar can see the wire on dsh >= 0.2. Since 0.2 moved
+  `tools[]` into the executor, every line it wrote there said `wireServedChars: 0`,
+  `wireSchemaChars: [0, 0]`, `wireShrunk: 0` while the wrapper was shrinking for real, and a
+  deployment whose only shrink is the wire wrote no line at all — the gate that asks whether
+  this assembly changed anything only ever saw the prompt half. The wrapper hands its numbers
+  to the mount now, and one line describes one whole request. CI caught it (`integration
+  against dsh latest`), and the assertion that went red is one this suite skips on a 0.1
+  install: the executor-era contract has a test of its own now, skipped below 0.2 and asserted
+  on it, so the blind spot is a gate instead of a hole.
 - **0.6.2 (2026-12-02)** — `statsDumpRaw` keeps the un-shrunk `tools:sdk` text beside the
   sidecar line, which turned the headline cost from a scaled estimate into a measured
   number: 281,441c, not the 239,589c a per-entry mean implied (14.9% low). The deployed

@@ -4,6 +4,34 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3] - 2026-12-02
+
+### Fixed
+
+- `statsFile` on dsh >= 0.2 (`executor: wrap`) recorded the wire as nothing: `wireServedChars: 0`,
+  `wireSchemaChars: [0, 0]`, `wireShrunk: 0`, `wireDropped: []`, on every line — the accounting read
+  `result.tools`, the array 0.2 moved out of the assembly carrier and into the tool executor that
+  contributes it *after* the waterfall. Worse than wrong: the gate asking whether this assembly
+  changed anything (`picked > 0 || sdkBefore > 0 || …`) only ever saw the prompt half, so a
+  deployment whose only shrink is the wire wrote no line at all. The executor wrapper now reports
+  the served wire from `describe()` — where those bytes are actually counted, and the moment they
+  go out — and the mount appends one merged line once both halves exist, deduplicated on content,
+  so a wire-only change lands and an unchanged request still does not repeat itself. The record
+  keeps its key order, and on dsh 0.1 the waterfall writes exactly the line it always wrote.
+
+### Added
+
+- A test for the shape the bug needed: a wire-only deployment (no SDK section, no prose override)
+  is accounted through the executor, with the tool count and the served size asserted. It is gated
+  on the executor contract — skipped before dsh 0.2, asserted on it. The assertion that went red in
+  CI lived in a test the 0.1 suite skips, which is how this shipped once already; now the blind
+  spot is a gate that says so out loud instead of a hole in the numbers.
+
+### Documented
+
+- Where the wire half comes from on 0.2, why a line now follows a presented request rather than
+  an assembly, and the one caveat that comes with it: the halves are paired per mount, not per
+  agent, because `describe()` is never told which scope it presents.
 ## [0.6.2] - 2026-12-02
 
 ### Added

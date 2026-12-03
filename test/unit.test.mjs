@@ -963,6 +963,36 @@ test('statsFile: exact SDK endpoints, one line per changed assembly', async () =
   assert.ok(after[1].wireServedChars > rec.wireServedChars, 'and the line must reflect it')
 })
 
+test('statsFile: a wire-only deployment is accounted through the executor', ONLY_EXECUTOR_ERA, async () => {
+  // dsh >= 0.2 moved tools[] out of the assembly carrier and into the executor, so
+  // the waterfall that writes this sidecar can no longer see the wire it is
+  // accounting for. A deployment with nothing but a wire shrink - no SDK section,
+  // no prose override, nothing the prompt half could notice - is the case that used
+  // to write no line at all, and whose numbers were silently zero. It is also the
+  // common case: an MCP-heavy agent that only wants smaller descriptions.
+  const file = join(statsDir(), 'wire-only.jsonl')
+  const { root, agentKey, toolsRow } = await setup({ statsFile: file })
+  await root.systemPrompt.assemble({ scope: agentKey })
+  const lines = readStats(file)
+  assert.equal(lines.length, 1, 'a wire-only shrink is an accounting event')
+  const rec = lines[0]
+  assert.equal(rec.wireShrunk, 1, 'the wrapper counted the tool it shrank')
+  assert.ok(rec.wireServedChars > 0, 'and knows what the request cost')
+  assert.ok(rec.wireSchemaChars[0] > rec.wireSchemaChars[1], 'from a real before to a real after')
+  assert.equal(rec.sdkRawChars, 0, 'the prompt half stayed empty')
+  // The same inventory again: the dedupe has to hold over the merged line, not just
+  // over the half the waterfall can see.
+  await root.systemPrompt.assemble({ scope: agentKey })
+  assert.equal(readStats(file).length, 1, 'an identical presentation must not add a line')
+  // A tool arriving later is only visible to the wrapper, and still has to land.
+  toolsRow.register(makeBigTool('late-wire-tool'))
+  await root.systemPrompt.assemble({ scope: agentKey })
+  const after = readStats(file)
+  assert.equal(after.length, 2, 'a bigger wire is a different line')
+  assert.equal(after[1].wireShrunk, 2, 'counted over the whole wire, not only the new tool')
+  assert.ok(after[1].wireServedChars > rec.wireServedChars, 'and measured over it')
+})
+
 test('statsFile: off by default, and the environment arms it for one boot', async () => {
   const quietDir = statsDir()
   const armed = join(statsDir(), 'from-env.jsonl')
